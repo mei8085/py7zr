@@ -470,6 +470,16 @@ class SevenZipFile(contextlib.AbstractContextManager):
         self.sig_header = SignatureHeader.retrieve(self.fp)  # type: ignore[arg-type]
         self.afterheader: int = self.fp.tell()
         self.fp.seek(self.sig_header.nextheaderofs, os.SEEK_CUR)
+        # read() pre-allocates what it is asked for, so refuse a declared header
+        # size that the file cannot hold before reading rather than after.
+        header_start = self.fp.tell()
+        try:
+            file_size = self.fp.seek(0, os.SEEK_END)
+            self.fp.seek(header_start, os.SEEK_SET)
+        except (AttributeError, OSError, ValueError):  # pragma: no-cover
+            file_size = None
+        if file_size is not None and self.sig_header.nextheadersize > file_size - header_start:
+            raise Bad7zFile("next header size %d exceeds the archive size" % self.sig_header.nextheadersize)
         buffer = io.BytesIO(self.fp.read(self.sig_header.nextheadersize))
         if self.sig_header.nextheadercrc != calculate_crc32(buffer.getvalue()):
             raise Bad7zFile("invalid header data")
@@ -1442,7 +1452,7 @@ class Worker:
                     if f.is_junction and not isinstance(fileish, MemIO) and sys.platform == "win32":
                         with io.BytesIO() as ofp:
                             self.decompress(fp, f.folder, ofp, f.uncompressed, f.compressed, src_end, q)
-                            dst: str = ofp.read().decode("utf-8")
+                            dst: str = self._decode_link_target(ofp.read())
                             if is_path_valid(fileish.parent.joinpath(dst), path):
                                 # fileish.unlink(missing_ok=True) > py3.7
                                 if fileish.exists():
@@ -1455,7 +1465,7 @@ class Worker:
                         with io.BytesIO() as omfp:
                             self.decompress(fp, f.folder, omfp, f.uncompressed, f.compressed, src_end, q)
                             omfp.seek(0)
-                            dst = omfp.read().decode("utf-8")
+                            dst = self._decode_link_target(omfp.read())
                             # check sym_target points inside an archive target?
                             if is_path_valid(fileish.parent.joinpath(dst), path):
                                 sym_target = pathlib.Path(dst)
@@ -1493,6 +1503,19 @@ class Worker:
             if f.crc32 is not None and crc32 != f.crc32:
                 raise CrcError(crc32, f.crc32, f.filename)
 
+    @staticmethod
+    def _decode_link_target(data: bytes) -> str:
+        """Decode a symlink/junction target stored as UTF-8 in the archive.
+
+        Corrupted or truncated data can leave an invalid byte sequence; that is a
+        malformed archive, so report it as Bad7zFile rather than leaking a
+        UnicodeDecodeError from the decoder.
+        """
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise Bad7zFile(f"invalid symlink target in archive: {e}") from e
+
     def decompress(
         self,
         fp: IO[bytes],
@@ -1525,6 +1548,7 @@ class Worker:
         previous_update_at = time.time()
         decompressed_bytes = 0
         while out_remaining > 0:
+            src_pos = fp.tell()
             tmp = decompressor.decompress(fp, min(out_remaining, max_block_size))
             if len(tmp) > 0:
                 if self.max_extract_size is not None:
@@ -1537,6 +1561,11 @@ class Worker:
                 out_remaining -= len(tmp)
                 fq.write(tmp)
                 crc32 = calculate_crc32(tmp, crc32)
+            elif fp.tell() == src_pos:
+                # The packed stream is spent and the decoder has nothing left to
+                # emit: waiting longer cannot reach the declared size.  This is a
+                # truncated or corrupted archive, not an endless feed.
+                raise Bad7zFile("decompression failed to make progress before reaching declared size")
             if q is not None:
                 time_delta = time.time() - previous_update_at
                 decompressed_bytes += len(tmp)
