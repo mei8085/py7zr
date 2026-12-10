@@ -9,6 +9,17 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+Fixed
+-----
+- The ``max_extract_size`` decompression bomb limit was enforced with a
+  per-worker private counter, so multi-process extraction of a multi-folder
+  archive could write far beyond the configured total and multi-threaded
+  extraction could occasionally overshoot it.  The limit is now backed by a
+  single archive-wide budget shared by serial, threaded and process workers;
+  exceeding it raises ``DecompressionBombError`` before the offending bytes
+  are written, all background workers stop, and no worker keeps writing after
+  the failure is reported.
+
 `v1.1.3`_
 =========
 

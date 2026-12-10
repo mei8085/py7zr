@@ -42,6 +42,7 @@ import time
 from collections.abc import Collection
 from dataclasses import dataclass
 from multiprocessing import Process
+from multiprocessing import Queue as MPQueue
 from shutil import ReadError
 from threading import Thread
 from typing import IO, TYPE_CHECKING, Any, BinaryIO, Protocol, TypedDict
@@ -49,6 +50,7 @@ from typing import IO, TYPE_CHECKING, Any, BinaryIO, Protocol, TypedDict
 import multivolumefile
 
 from py7zr.archiveinfo import Folder, Header, SignatureHeader
+from py7zr.budget import ExtractBudget, make_extract_budget
 from py7zr.callbacks import ExtractCallback
 from py7zr.compressor import SupportedMethods, get_methods_names
 from py7zr.exceptions import (
@@ -674,6 +676,11 @@ class SevenZipFile(contextlib.AbstractContextManager):
             return
         # set file properties
         for outfilename, properties in target_files:
+            # A member may be missing when extraction aborted partway through
+            # (e.g. DecompressionBombError); skip post-processing it rather
+            # than masking the original failure with an unrelated OSError.
+            if not outfilename.exists():
+                continue
             # mtime
             lastwritetime = properties.get("lastwritetime")
             if lastwritetime is not None:
@@ -1288,7 +1295,10 @@ class Worker:
         self.current_file_index = len(self.files)
         self.last_file_index = len(self.files) - 1
         self.max_extract_size: int | None = None
-        self._total_extracted: int = 0
+        # Archive-wide decompression budget; created lazily in extract() so
+        # that a fresh, zeroed budget backs every extraction (including after
+        # reset()) and so its primitives match the actual concurrency mode.
+        self.budget: ExtractBudget | None = None
         if mp:
             self.concurrent: type[Thread | Process] = Process
         else:
@@ -1303,6 +1313,10 @@ class Worker:
         q=None,
     ) -> None:
         """Extract worker method to handle 7zip folder and decompress each files."""
+        # A fresh, zeroed budget for this extraction, shared by every worker
+        # so that the archive-wide total is enforced identically in serial,
+        # thread and process modes.
+        self.budget = make_extract_budget(self.concurrent is Process, self.max_extract_size)
         if hasattr(self.header, "main_streams") and self.header.main_streams is not None:
             src_end = self.src_start + self.header.main_streams.packinfo.packpositions[-1]
             numfolders = self.header.main_streams.unpackinfo.numfolders
@@ -1340,13 +1354,42 @@ class Worker:
                         raise InternalError("Caught unknown variable status error")
                     filename: str = getattr(fp, "name", "")  # do not become "" but it is for type check.
                     self.extract_single(open(filename, "rb"), empty_files, path, 0, 0, q)
-                    concurrent_tasks = []
-                    exc_q: queue.Queue = queue.Queue()
+                    concurrent_tasks: list[Thread | Process] = []
+                    # The budget is always created at the start of extract().
+                    assert self.budget is not None
+                    budget: ExtractBudget = self.budget
+                    # A multiprocessing.Queue is required when running worker
+                    # processes: a threading.Queue cannot cross process
+                    # boundaries and would swallow worker exceptions.
+                    exc_q: queue.Queue | MPQueue = MPQueue() if self.concurrent is Process else queue.Queue()
                     max_workers = max(1, os.cpu_count() or 1)
+
+                    def _drain_workers() -> BaseException | None:
+                        """Wait for every launched worker and return the first
+                        exception reported by any of them.  A process that
+                        does not wind down on its own is terminated so that no
+                        background writer survives this extraction."""
+                        first_error: BaseException | None = None
+                        for proc in concurrent_tasks:
+                            proc.join()
+                            if isinstance(proc, Process) and proc.is_alive():
+                                # A process stuck in a native call can only be
+                                # stopped forcibly; guarantee nothing keeps
+                                # writing after the call returns.
+                                proc.terminate()
+                                proc.join()
+                            if first_error is None and not exc_q.empty():
+                                first_error = exc_q.get()[1]
+                        return first_error
+
                     for i in range(numfolders):
                         if skip_notarget:
                             if not any([self.target_filepath.get(f.id, None) for f in folders[i].files]):
                                 continue
+                        # Do not launch further folders once a worker has
+                        # failed: the shared budget is already aborting.
+                        if not exc_q.empty():
+                            break
                         p = self.concurrent(
                             target=self.extract_single,
                             args=(
@@ -1363,14 +1406,24 @@ class Worker:
                         p.start()
                         concurrent_tasks.append(p)
                         if len(concurrent_tasks) >= max_workers:
-                            concurrent_tasks.pop(0).join()
-                    for p in concurrent_tasks:
-                        p.join()
-                    if exc_q.empty():
-                        pass
-                    else:
-                        exc_info = exc_q.get()
-                        raise exc_info[1].with_traceback(exc_info[2])
+                            joined = concurrent_tasks.pop(0)
+                            joined.join()
+                            if isinstance(joined, Process) and joined.is_alive():
+                                joined.terminate()
+                                joined.join()
+                            if not exc_q.empty():
+                                # Stop launching any further folders.
+                                break
+                    # Join all launched workers before inspecting the queue:
+                    # a thread may not have reported its exception yet, while
+                    # the abort flag makes every survivor stop at the next
+                    # chunk boundary instead of writing more data.
+                    failed = not exc_q.empty()
+                    if failed:
+                        budget.abort()
+                    error = _drain_workers()
+                    if error is not None:
+                        raise error
         else:
             empty_files = [f for f in self.files if f.emptystream]
             self.extract_single(fp, empty_files, path, 0, 0, q)
@@ -1400,8 +1453,16 @@ class Worker:
             if exc_q is None:
                 raise e
             else:
-                exc_tuple = sys.exc_info()
-                exc_q.put(exc_tuple)
+                # Only the exception type and instance are sent: a traceback
+                # object is not picklable and would break process workers
+                # under the spawn start method.
+                try:
+                    exc_q.put((type(e), e))
+                except Exception:
+                    exc_q.put((DecompressionBombError, DecompressionBombError(str(e))))
+                if self.budget is not None:
+                    # Wake every sibling worker so extraction stops promptly.
+                    self.budget.abort()
 
     def _extract_single(
         self,
@@ -1525,15 +1586,17 @@ class Worker:
         previous_update_at = time.time()
         decompressed_bytes = 0
         while out_remaining > 0:
+            # Stop promptly once another worker has failed or exhausted the
+            # budget, instead of decompressing and writing another block.
+            if self.budget is not None:
+                self.budget.raise_if_aborted()
             tmp = decompressor.decompress(fp, min(out_remaining, max_block_size))
             if len(tmp) > 0:
-                if self.max_extract_size is not None:
-                    self._total_extracted += len(tmp)
-                    if self._total_extracted > self.max_extract_size:
-                        raise DecompressionBombError(
-                            f"Extraction aborted: decompressed size {self._total_extracted} "
-                            f"exceeds limit of {self.max_extract_size} bytes"
-                        )
+                if self.budget is not None:
+                    # Raises DecompressionBombError before the bytes are
+                    # written, so the cumulative output never exceeds the
+                    # configured limit.
+                    self.budget.charge(len(tmp))
                 out_remaining -= len(tmp)
                 fq.write(tmp)
                 crc32 = calculate_crc32(tmp, crc32)
