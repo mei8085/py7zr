@@ -36,7 +36,7 @@ import pyppmd
 from Cryptodome.Cipher import AES
 from Cryptodome.Random import get_random_bytes
 
-from py7zr.exceptions import PasswordRequired, UnsupportedCompressionMethodError
+from py7zr.exceptions import Bad7zFile, PasswordRequired, UnsupportedCompressionMethodError
 from py7zr.helpers import calculate_crc32, calculate_key
 from py7zr.io import Buffer
 from py7zr.properties import (
@@ -675,7 +675,14 @@ class SevenZipDecompressor:
     def _decompress(self, data, max_length: int):
         for i, decompressor in enumerate(self.chain):
             if self._unpacked[i] < self._unpacksizes[i]:
-                data = decompressor.decompress(data, max_length)
+                try:
+                    data = decompressor.decompress(data, max_length)
+                except EOFError:
+                    # The native decoder already reached the end of its stream
+                    # while the declared unpack size is still unmet.
+                    raise Bad7zFile(
+                        "Compressed stream ended before the declared uncompressed data was complete."
+                    )
                 self._unpacked[i] += len(data)
             elif len(data) == 0:
                 data = b""
@@ -702,8 +709,10 @@ class SevenZipDecompressor:
         return data
 
     def decompress(self, fp, max_length: int = -1) -> bytes:
+        consumed_input = True
         if max_length < 0:
             data = self._read_data(fp)
+            consumed_input = len(data) > 0 or len(self._unused) > 0
             res = self._buf[self._pos :] + self._decompress(self._unused + data, max_length)
             self._buf = bytearray()
             self._unused = bytearray()
@@ -715,6 +724,7 @@ class SevenZipDecompressor:
                 self._pos += max_length
             else:
                 data = self._read_data(fp)
+                consumed_input = len(data) > 0 or len(self._unused) > 0
                 if len(self._unused) > 0:
                     tmp = self._decompress(self._unused + data, max_length)
                     self._unused = bytearray()
@@ -728,6 +738,11 @@ class SevenZipDecompressor:
                     res = self._buf[self._pos :] + tmp[: max_length - current_buf_len]
                     self._buf = bytearray(tmp[max_length - current_buf_len :])
                     self._pos = 0
+        if len(res) == 0 and not consumed_input:
+            # The packed stream is exhausted but the declared uncompressed data
+            # is not complete.  Without this guard callers would keep asking for
+            # more data and loop forever.
+            raise Bad7zFile("Compressed stream ended before the declared uncompressed data was complete.")
         self.digest = calculate_crc32(res, self.digest)
         return res
 

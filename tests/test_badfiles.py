@@ -595,3 +595,53 @@ def test_extract_rejects_symlink_to_archive_itself(tmp_path):
     with SevenZipFile(target, "r") as archive:
         with pytest.raises(Bad7zFile):
             archive.extractall(path=extract_dir)
+
+
+@pytest.mark.security
+def test_extract_terminates_on_truncated_solid_stream(tmp_path):
+    """
+    When the packed stream of a solid folder is exhausted before the declared
+    uncompressed size of its members is reached, member decoding must terminate
+    with Bad7zFile instead of looping forever asking for more data.
+    """
+    from py7zr.archiveinfo import SignatureHeader
+
+    source_dir = tmp_path / "src"
+    source_dir.mkdir()
+    for name in ["a.txt", "b.txt", "c.txt"]:
+        (source_dir / name).write_bytes((name.encode() * 1000)[:1000])
+
+    good = tmp_path / "good.7z"
+    my_filters = [{"id": FILTER_LZMA2, "preset": PRESET_DEFAULT}]
+    with SevenZipFile(good, "w", filters=my_filters) as archive:
+        archive.writeall(source_dir, arcname="src")
+
+    broken = tmp_path / "broken.7z"
+    with SevenZipFile(good, "r") as archive:
+        nextheaderofs = archive.sig_header.nextheaderofs
+        payload = good.read_bytes()[32 : 32 + nextheaderofs]
+        # Declare the first member larger than the whole folder stream can hold.
+        archive.header.main_streams.substreamsinfo.unpacksizes[0] += 5000
+        with broken.open("wb") as fp:
+            sig = SignatureHeader()
+            sig._write_skeleton(fp)
+            afterheader = fp.tell()
+            fp.write(payload)
+            pos, header_len, header_crc = archive.header.write(fp, afterheader, encoded=False)
+            sig.nextheaderofs = pos - afterheader
+            sig.nextheadersize = header_len
+            sig.nextheadercrc = header_crc
+            sig.calccrc(header_len, header_crc)
+            sig.write(fp)
+
+    with pytest.raises(Bad7zFile):
+        with SevenZipFile(broken, "r") as archive:
+            archive.extractall(path=tmp_path / "extract")
+
+    with pytest.raises(Bad7zFile):
+        with SevenZipFile(broken, "r") as archive:
+            archive.testzip()
+
+    with pytest.raises(Bad7zFile):
+        with SevenZipFile(broken, "r") as archive:
+            archive.extract(path=tmp_path / "extract2", targets=["src/a.txt"])
