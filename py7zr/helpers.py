@@ -22,8 +22,6 @@
 #
 from __future__ import annotations
 
-import ctypes
-import hashlib
 import os
 import pathlib
 import platform
@@ -60,6 +58,8 @@ def calculate_crc32(data: bytes, value: int = 0, blocksize: int = 1024 * 1024) -
 
 
 def _get_hash(digest: str):
+    import hashlib
+
     if digest not in hashlib.algorithms_available:
         raise ValueError("Unknown digest method for password protection.")
     if digest == "sha256":
@@ -86,6 +86,8 @@ def _calculate_key2(password: bytes, cycles: int, salt: bytes, digest: str):
     """Calculate 7zip AES encryption key.
     It uses ctypes and memoryview buffer and zero-copy technology on Python."""
     assert cycles <= 0x3F
+    import ctypes
+
     if cycles == 0x3F:
         key: bytes = bytes(bytearray(salt + password + bytes(32))[:32])
     else:

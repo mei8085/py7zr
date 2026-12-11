@@ -16,7 +16,6 @@
 #    You should have received a copy of the GNU Lesser General Public
 #    License along with this library; if not, write to the Free Software
 #    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
-import hashlib
 import io
 from abc import ABC, abstractmethod
 
@@ -54,6 +53,8 @@ class Py7zIO(ABC):
 
 class HashIO(Py7zIO):
     def __init__(self, filename):
+        import hashlib
+
         self.filename = filename
         self.hash = hashlib.sha256()
         self._size: int = 0

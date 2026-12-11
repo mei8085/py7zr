@@ -41,12 +41,9 @@ import sys
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
-from multiprocessing import Process
 from shutil import ReadError
 from threading import Thread
 from typing import IO, TYPE_CHECKING, Any, BinaryIO, Protocol, TypedDict
-
-import multivolumefile
 
 from py7zr.archiveinfo import Folder, Header, SignatureHeader
 from py7zr.callbacks import ExtractCallback
@@ -73,7 +70,7 @@ from py7zr.helpers import (
 )
 from py7zr.io import MemIO, NullIO, WriterFactory
 from py7zr.member import FILE_ATTRIBUTE_UNIX_EXTENSION, MemberType
-from py7zr.properties import DEFAULT_FILTERS, FILTER_DEFLATE64, MAGIC_7Z, get_default_blocksize, get_memory_limit
+from py7zr.properties import DEFAULT_FILTERS, FILTER_DEFLATE64, MAGIC_7Z, get_default_blocksize
 
 if TYPE_CHECKING:
     from typing_extensions import NotRequired
@@ -357,6 +354,20 @@ class FileInfo:
             )
 
 
+def _is_multivolume_file(file: Any) -> bool:
+    """Return True when *file* is a multivolumefile.MultiVolume object.
+
+    ``multivolumefile`` is only needed for split archives, so import it
+    lazily to keep the resident memory of ordinary single-volume extraction
+    as small as possible.
+    """
+    try:
+        import multivolumefile
+    except ImportError:  # pragma: no cover - multivolumefile is a declared dependency
+        return False
+    return isinstance(file, multivolumefile.MultiVolume)
+
+
 class SevenZipFile(contextlib.AbstractContextManager):
     """The SevenZipFile Class provides an interface to 7z archives."""
 
@@ -414,7 +425,7 @@ class SevenZipFile(contextlib.AbstractContextManager):
                     raise
                 break
             self.mode = mode
-        elif isinstance(file, multivolumefile.MultiVolume):
+        elif _is_multivolume_file(file):
             self._filePassed = True
             self.fp = file
             self.filename = None
@@ -964,7 +975,7 @@ class SevenZipFile(contextlib.AbstractContextManager):
     def archiveinfo(self) -> ArchiveInfo:
         uncompressed_list = [f.uncompressed for f in self.files]
         total_uncompressed = functools.reduce(lambda x, y: x + y, uncompressed_list, 0)
-        if isinstance(self.fp, multivolumefile.MultiVolume):
+        if _is_multivolume_file(self.fp):
             fname = self.fp.name
             fstat = self.fp.stat()
         else:
@@ -1290,6 +1301,9 @@ class Worker:
         self.max_extract_size: int | None = None
         self._total_extracted: int = 0
         if mp:
+            # multiprocessing is only used for explicit multi-process mode.
+            from multiprocessing import Process
+
             self.concurrent: type[Thread | Process] = Process
         else:
             self.concurrent = Thread
@@ -1519,7 +1533,14 @@ class Worker:
         """
         assert folder is not None
         out_remaining = size
-        max_block_size = get_memory_limit()
+        # Bound each decompressor call to the standard streaming block.
+        # The previous get_memory_limit() value (up to 128 MiB) only capped the
+        # requested output length while the decompressor itself reads a block
+        # of packed input, and calling the memory probe per member pulled
+        # psutil into the extraction hot path.  A fixed block keeps the
+        # per-call buffers bounded (important for solid folders with many
+        # small members) without changing throughput for large members.
+        max_block_size = get_default_blocksize()
         crc32 = 0
         decompressor = folder.get_decompressor(compressed_size)
         previous_update_at = time.time()

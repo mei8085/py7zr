@@ -22,6 +22,7 @@
 # Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 #
 import bz2
+import importlib
 import lzma
 import struct
 import sys
@@ -29,12 +30,6 @@ import zlib
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Any, Optional, Union
-
-import bcj
-import inflate64
-import pyppmd
-from Cryptodome.Cipher import AES
-from Cryptodome.Random import get_random_bytes
 
 from py7zr.exceptions import PasswordRequired, UnsupportedCompressionMethodError
 from py7zr.helpers import calculate_crc32, calculate_key
@@ -63,20 +58,52 @@ from py7zr.properties import (
     get_default_blocksize,
 )
 
-try:
-    import brotli  # type: ignore  # noqa
-except ImportError:
-    try:
-        import brotlicffi as brotli  # type: ignore  # noqa
-    except ImportError:
-        brotli = None
+# Optional/heavy codec backends are imported lazily on first use through the
+# module __getattr__ hook below.  A solid LZMA2/COPY extraction only needs the
+# standard-library lzma/bz2/zlib modules; eagerly loading the native BCJ,
+# PPMd, Deflate64, AES, Brotli and Zstandard extensions adds tens of MiB to
+# the resident set of every extraction process.
+_LAZY_MODULES: dict[str, str] = {
+    "bcj": "bcj",
+    "inflate64": "inflate64",
+    "pyppmd": "pyppmd",
+    "zstd": "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd",
+}
+_LAZY_FROM_MODULE: dict[str, tuple[str, str | None]] = {
+    "AES": ("Cryptodome.Cipher.AES", None),
+    "get_random_bytes": ("Cryptodome.Random", "get_random_bytes"),
+}
+
+
+def _load_lazy_symbol(name: str) -> Any:
+    if name in _LAZY_MODULES:
+        return importlib.import_module(_LAZY_MODULES[name])
+    if name == "brotli":
+        try:
+            return importlib.import_module("brotli")
+        except ImportError:
+            try:
+                return importlib.import_module("brotlicffi")
+            except ImportError:
+                return None
+    if name in _LAZY_FROM_MODULE:
+        module_name, attribute = _LAZY_FROM_MODULE[name]
+        module = importlib.import_module(module_name)
+        return module if attribute is None else getattr(module, attribute)
+    raise AttributeError(f"module {__name__!r} does not define {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    # PEP 562: import optional codec backends only when actually used.
+    if name in _LAZY_MODULES or name in _LAZY_FROM_MODULE or name == "brotli":
+        value = _load_lazy_symbol(name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 brotli_major = 1
 brotli_minor = 0
-
-if sys.version_info >= (3, 14):
-    from compression import zstd
-else:
-    from backports import zstd
 
 
 class ISevenZipCompressor(ABC):
@@ -117,6 +144,9 @@ class AESCompressor(ISevenZipCompressor):
     AES_CBC_BLOCKSIZE = 16
 
     def __init__(self, password: str, blocksize: int | None = None) -> None:
+        from Cryptodome.Cipher import AES
+        from Cryptodome.Random import get_random_bytes
+
         self.cycles = 19  # as same as p7zip
         self.iv = get_random_bytes(16)
         self.salt = b""
@@ -186,6 +216,8 @@ class AESDecompressor(ISevenZipDecompressor):
     """Decrypt data"""
 
     def __init__(self, aes_properties: bytes, password: str, blocksize: int | None = None) -> None:
+        from Cryptodome.Cipher import AES
+
         firstbyte = aes_properties[0]
         numcyclespower = firstbyte & 0x3F
         if firstbyte & 0xC0 != 0:
@@ -275,6 +307,8 @@ class Deflate64Compressor(ISevenZipCompressor):
         if hasattr(sys, "pypy_version_info"):
             self._enabled = False  # compression on pypy is disabled
         else:
+            import inflate64
+
             self._compressor = inflate64.Deflater()
             self._enabled = True
 
@@ -298,6 +332,8 @@ class Deflate64Decompressor(ISevenZipDecompressor):
         if hasattr(sys, "pypy_version_info"):
             self._enabled = False
         else:
+            import inflate64
+
             self._decompressor = inflate64.Inflater()
             self._enabled = True
 
@@ -338,6 +374,8 @@ class PpmdDecompressor(ISevenZipDecompressor):
             order, mem, _, _ = struct.unpack("<BLBB", properties)
         else:
             raise UnsupportedCompressionMethodError(properties, "Unknown size of properties is passed")
+        import pyppmd
+
         self.decoder = pyppmd.Ppmd7Decoder(order, mem)
 
     def decompress(self, data: bytes | bytearray | memoryview, max_length=-1) -> bytes:
@@ -351,6 +389,8 @@ class PpmdCompressor(ISevenZipCompressor):
 
     def __init__(self, properties: bytes):
         order, mem = self._decode_property(properties)
+        import pyppmd
+
         self.encoder = pyppmd.Ppmd7Encoder(order, mem)
 
     def compress(self, data: bytes | bytearray | memoryview) -> bytes:
@@ -388,6 +428,8 @@ class PpmdCompressor(ISevenZipCompressor):
 
 class BcjSparcDecoder(ISevenZipDecompressor):
     def __init__(self, size: int):
+        import bcj
+
         self.decoder = bcj.SparcDecoder(size)
 
     def decompress(self, data: bytes | bytearray | memoryview, max_length: int = -1) -> bytes:
@@ -396,6 +438,8 @@ class BcjSparcDecoder(ISevenZipDecompressor):
 
 class BcjSparcEncoder(ISevenZipCompressor):
     def __init__(self):
+        import bcj
+
         self.encoder = bcj.SparcEncoder()
 
     def compress(self, data: bytes | bytearray | memoryview) -> bytes:
@@ -407,6 +451,8 @@ class BcjSparcEncoder(ISevenZipCompressor):
 
 class BcjPpcDecoder(ISevenZipDecompressor):
     def __init__(self, size: int):
+        import bcj
+
         self.decoder = bcj.PPCDecoder(size)
 
     def decompress(self, data: bytes | bytearray | memoryview, max_length: int = -1) -> bytes:
@@ -415,6 +461,8 @@ class BcjPpcDecoder(ISevenZipDecompressor):
 
 class BcjPpcEncoder(ISevenZipCompressor):
     def __init__(self):
+        import bcj
+
         self.encoder = bcj.PPCEncoder()
 
     def compress(self, data: bytes | bytearray | memoryview) -> bytes:
@@ -426,6 +474,8 @@ class BcjPpcEncoder(ISevenZipCompressor):
 
 class BcjArmtDecoder(ISevenZipDecompressor):
     def __init__(self, size: int):
+        import bcj
+
         self.decoder = bcj.ARMTDecoder(size)
 
     def decompress(self, data: bytes | bytearray | memoryview, max_length: int = -1) -> bytes:
@@ -434,6 +484,8 @@ class BcjArmtDecoder(ISevenZipDecompressor):
 
 class BcjArmtEncoder(ISevenZipCompressor):
     def __init__(self):
+        import bcj
+
         self.encoder = bcj.ARMTEncoder()
 
     def compress(self, data: bytes | bytearray | memoryview) -> bytes:
@@ -445,6 +497,8 @@ class BcjArmtEncoder(ISevenZipCompressor):
 
 class BcjArmDecoder(ISevenZipDecompressor):
     def __init__(self, size: int):
+        import bcj
+
         self.decoder = bcj.ARMDecoder(size)
 
     def decompress(self, data: bytes | bytearray | memoryview, max_length: int = -1) -> bytes:
@@ -453,6 +507,8 @@ class BcjArmDecoder(ISevenZipDecompressor):
 
 class BcjArmEncoder(ISevenZipCompressor):
     def __init__(self):
+        import bcj
+
         self.encoder = bcj.ARMEncoder()
 
     def compress(self, data: bytes | bytearray | memoryview) -> bytes:
@@ -464,6 +520,8 @@ class BcjArmEncoder(ISevenZipCompressor):
 
 class BCJDecoder(ISevenZipDecompressor):
     def __init__(self, size: int):
+        import bcj
+
         self.decoder = bcj.BCJDecoder(size)
 
     def decompress(self, data: bytes | bytearray | memoryview, max_length: int = -1) -> bytes:
@@ -472,6 +530,8 @@ class BCJDecoder(ISevenZipDecompressor):
 
 class BCJEncoder(ISevenZipCompressor):
     def __init__(self):
+        import bcj
+
         self.encoder = bcj.BCJEncoder()
 
     def compress(self, data: bytes | bytearray | memoryview) -> bytes:
@@ -483,6 +543,7 @@ class BCJEncoder(ISevenZipCompressor):
 
 class BrotliCompressor(ISevenZipCompressor):
     def __init__(self, level):
+        brotli = _load_lazy_symbol("brotli")
         if brotli is None:
             raise UnsupportedCompressionMethodError(
                 None,
@@ -499,6 +560,7 @@ class BrotliCompressor(ISevenZipCompressor):
 
 class BrotliDecompressor(ISevenZipDecompressor):
     def __init__(self, properties: bytes, block_size: int):
+        brotli = _load_lazy_symbol("brotli")
         if brotli is None:
             raise UnsupportedCompressionMethodError(
                 None,
@@ -527,6 +589,7 @@ class BrotliDecompressor(ISevenZipDecompressor):
 
 class ZstdCompressor(ISevenZipCompressor):
     def __init__(self, level: int):
+        zstd = _load_lazy_symbol("zstd")
         self.compressor = zstd.ZstdCompressor(level)
 
     def compress(self, data: bytes | bytearray | memoryview) -> bytes:
@@ -538,6 +601,7 @@ class ZstdCompressor(ISevenZipCompressor):
 
 class ZstdDecompressor(ISevenZipDecompressor):
     def __init__(self, properties: bytes, blocksize: int):
+        zstd = _load_lazy_symbol("zstd")
         if len(properties) not in [3, 5]:
             raise UnsupportedCompressionMethodError(properties, "Zstd takes 3 or 5 bytes properties.")
         if (properties[0], properties[1], 0) > zstd.zstd_version_info:
@@ -683,7 +747,15 @@ class SevenZipDecompressor:
                 raise EOFError
         return data
 
-    def _read_data(self, fp):
+    # Minimum packed-input chunk fed to a codec chain for one decompressor
+    # call.  It keeps per-call buffers bounded when a solid folder holds many
+    # small members (a full default block of ~1 MiB fed against a 4 KiB output
+    # request makes streaming codecs retain almost the whole folder internally),
+    # while the 16-byte alignment keeps the AES-CBC filter on full blocks.
+    MIN_DECODE_READ_SIZE = 4096
+    DECODE_READ_ALIGNMENT = 16
+
+    def _read_data(self, fp, max_length: int = -1):
         # read data from disk
         # determine read siize
         #    rest_size: rest size of packed data
@@ -694,6 +766,17 @@ class SevenZipDecompressor:
         rest_size = self.input_size - self.consumed
         unused_s = len(self._unused)
         read_size = min(rest_size - unused_s, self.block_size - unused_s)
+        if max_length > 0:
+            # Size the packed read to the requested output chunk so that a
+            # tiny per-member request does not pull a full block of input
+            # which the codec would buffer unconsumed (notably CPython's lzma
+            # decompressor grows an internal input buffer across calls).
+            # Round up to the minimum aligned chunk: residual calls after a
+            # codec header may request only a few output bytes, and block
+            # filters such as AES-CBC must receive whole blocks.
+            wanted = max(max_length, self.MIN_DECODE_READ_SIZE)
+            wanted = (wanted + self.DECODE_READ_ALIGNMENT - 1) & ~(self.DECODE_READ_ALIGNMENT - 1)
+            read_size = min(read_size, wanted)
         if read_size > 0:
             data = fp.read(read_size)
             self.consumed += len(data)
@@ -714,7 +797,7 @@ class SevenZipDecompressor:
                 res = self._buf[self._pos : self._pos + max_length]
                 self._pos += max_length
             else:
-                data = self._read_data(fp)
+                data = self._read_data(fp, max_length)
                 if len(self._unused) > 0:
                     tmp = self._decompress(self._unused + data, max_length)
                     self._unused = bytearray()
@@ -871,6 +954,7 @@ class SevenZipCompressor:
         elif SupportedMethods.need_property(filter_id):
             if filter_id == FILTER_ZSTD:
                 level = alt_filter.get("level", 3)
+                zstd = _load_lazy_symbol("zstd")
                 properties = struct.pack("BBBBB", zstd.zstd_version_info[0], zstd.zstd_version_info[1], level, 0, 0)
                 compressor = algorithm_class_map[filter_id][0](level=level)
             elif filter_id == FILTER_PPMD:
